@@ -1,72 +1,371 @@
 package com.company.promoengine.engine;
 
-import com.company.promoengine.domain.AuditEntry;
-import com.company.promoengine.domain.Cart;
-import com.company.promoengine.domain.CartItem;
-import com.company.promoengine.domain.EvaluationResult;
-import com.company.promoengine.domain.ItemizedLine;
-import com.company.promoengine.domain.Money;
-import com.company.promoengine.domain.PromotionRule;
-import com.company.promoengine.domain.RuleStatus;
+import com.company.promoengine.domain.*;
+
 import java.math.BigDecimal;
-import java.util.List;
-import java.util.Objects;
+import java.util.*;
+
 import org.springframework.stereotype.Component;
 
 /**
- * Placeholder engine. It prices each line at {@code unitPrice * quantity} and
- * grants no discounts, so the application boots and the no-promotion path is real.
+ * Evaluates promotion rules in deterministic order and applies eligible
+ * discounts to individual pricing units.
  *
- * <p>TODO: replace this body with the README evaluation algorithm
- * (stable priority order, validity window, exclusive groups, running subtotal,
- * per-line HALF_UP discounts, cart-level allocation, and a 0.00 floor).
- * Every input rule must produce one audit entry. The skip reason below is only
- * a stub and is not part of the contract.
+ * <p>Each rule produces an audit entry. Discounts are applied sequentially,
+ * so later rules operate on the updated prices.</p>
  */
+
 @Component
 public class DefaultPromotionEngine implements PromotionEngine {
-
-    static final String NOT_IMPLEMENTED = "Skipped: promotion engine not implemented";
 
     @Override
     public EvaluationResult evaluate(Cart cart, List<PromotionRule> promotions) {
         Objects.requireNonNull(cart, "cart");
         Objects.requireNonNull(promotions, "promotions");
 
-        var lines = cart.items().stream().map(DefaultPromotionEngine::unchangedLine).toList();
-        var original = lines.stream()
-                .map(ItemizedLine::originalExtendedPrice)
-                .reduce(Money.ZERO, BigDecimal::add);
+        // 1. Expand cart items into individual pricing units.
+        List<PricingUnit> units = PricingUnitFactory.create(cart);
 
-        var audit = promotions.stream()
-                .map(rule -> new AuditEntry(
+        // 2. Calculate the original cart subtotal.
+        BigDecimal originalSubtotal = Money.of(PricingCalculator.subtotal(units));
+
+        // 4. Sort promotions in deterministic order.
+        List<PromotionRule> sortedPromotions =
+                PromotionSorter.sort(promotions);
+
+
+        Set<String> claimedGroups = new HashSet<>();
+        List<AuditEntry> audit = new ArrayList<>();
+
+        for (PromotionRule rule : sortedPromotions) {
+
+            String reason = PromotionEligibility.checkPreconditions(
+                    rule,
+                    cart.evaluationTimestamp(),
+                    claimedGroups
+            );
+
+
+
+            if (reason != null) {
+                audit.add(new AuditEntry(
                         rule.id(),
                         rule.name(),
                         rule.type(),
                         RuleStatus.SKIPPED,
                         Money.ZERO,
-                        NOT_IMPLEMENTED))
-                .toList();
+                        reason
+                ));
+                continue;
+            }
+
+            if (rule.type() == RuleType.PERCENTAGE_OFF_CATEGORY) {
+
+                List<PricingUnit> eligibleUnits =
+                        CategoryPercentageApplier.eligibleUnits(units, rule);
+
+                Map<Integer, BigDecimal> discountsByLine =
+                        CategoryPercentageApplier.calculateLineDiscounts(
+                                eligibleUnits,
+                                rule
+                        );
+
+                BigDecimal discount = discountsByLine.values().stream()
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "No eligible units or no discount available"
+                    ));
+                    continue;
+                }
+
+                CategoryPercentageApplier.applyDiscount(
+                        eligibleUnits,
+                        discountsByLine
+                );
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        Money.of(discount),
+                        "Category percentage discount applied"
+                ));
+
+                if (rule.exclusiveGroup() != null
+                        && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+            if (rule.type() == RuleType.CART_PERCENTAGE_OFF) {
+                List<PricingUnit> eligibleUnits =
+                        CartPercentageApplier.eligibleUnits(units, rule);
+
+                BigDecimal eligibleSubtotal =
+                        CartPercentageApplier.eligibleSubtotal(eligibleUnits);
+
+                BigDecimal discount =
+                        CartPercentageApplier.calculateDiscount(eligibleSubtotal, rule);
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "Eligible subtotal is zero; no discount to apply"
+                    ));
+                    continue;
+                }
+
+                Map<Integer, BigDecimal> discountsByLine =
+                        CartPercentageApplier.allocateDiscount(eligibleUnits, discount);
+
+                CartPercentageApplier.applyDiscounts(eligibleUnits, discountsByLine);
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        Money.of(discount),
+                        "Cart percentage discount applied"
+                ));
+
+                if (rule.exclusiveGroup() != null && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+            if (rule.type() == RuleType.BUY_X_GET_CHEAPEST_FREE) {
+
+                List<PricingUnit> eligibleUnits =
+                        BuyXGetCheapestFreeApplier.eligibleUnits(units, rule);
+
+                BigDecimal discount =
+                        BuyXGetCheapestFreeApplier.apply(eligibleUnits, rule);
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "No complete Buy X Get Y group available"
+                    ));
+                    continue;
+                }
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        Money.of(discount),
+                        "Buy X Get Cheapest Y Free promotion applied"
+                ));
+
+                if (rule.exclusiveGroup() != null
+                        && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+
+            if (rule.type() == RuleType.BUNDLE_FIXED_PRICE) {
+
+                BigDecimal discount =
+                        BundleFixedPriceApplier.apply(units, rule);
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "No complete bundle with positive savings available"
+                    ));
+                    continue;
+                }
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        discount,
+                        "Fixed-price bundle applied successfully"
+                ));
+
+                if (rule.exclusiveGroup() != null
+                        && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+
+            if (rule.type() == RuleType.TIERED_SPEND) {
+
+                List<PricingUnit> eligibleUnits =
+                        CartPercentageApplier.eligibleUnits(units, rule);
+
+                BigDecimal eligibleSubtotal =
+                        CartPercentageApplier.eligibleSubtotal(eligibleUnits);
+
+                SpendTier selectedTier =
+                        TieredSpendApplier.selectTier(eligibleSubtotal, rule);
+
+                BigDecimal discount =
+                        TieredSpendApplier.calculateDiscount(
+                                eligibleSubtotal,
+                                selectedTier
+                        );
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "No qualifying spend tier or no discount available"
+                    ));
+                    continue;
+                }
+
+                var discountsByLine =
+                        CartPercentageApplier.allocateDiscount(
+                                eligibleUnits,
+                                discount
+                        );
+
+                CartPercentageApplier.applyDiscounts(
+                        eligibleUnits,
+                        discountsByLine
+                );
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        discount,
+                        "Qualifying spend tier applied successfully"
+                ));
+
+                if (rule.exclusiveGroup() != null
+                        && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+
+
+            if (rule.type() == RuleType.COUPON_PAYMENT_OFF) {
+
+                if (!CouponPaymentApplier.matches(cart, rule)) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "Coupon code or payment method did not match"
+                    ));
+                    continue;
+                }
+
+                List<PricingUnit> eligibleUnits =
+                        CartPercentageApplier.eligibleUnits(units, rule);
+
+                BigDecimal eligibleSubtotal =
+                        CartPercentageApplier.eligibleSubtotal(eligibleUnits);
+
+                BigDecimal discount =
+                        CouponPaymentApplier.calculateDiscount(
+                                eligibleSubtotal,
+                                rule
+                        );
+
+                if (discount.signum() <= 0) {
+                    audit.add(new AuditEntry(
+                            rule.id(),
+                            rule.name(),
+                            rule.type(),
+                            RuleStatus.SKIPPED,
+                            Money.ZERO,
+                            "No eligible subtotal available for coupon discount"
+                    ));
+                    continue;
+                }
+
+                var discountsByLine =
+                        CartPercentageApplier.allocateDiscount(
+                                eligibleUnits,
+                                discount
+                        );
+
+                CartPercentageApplier.applyDiscounts(
+                        eligibleUnits,
+                        discountsByLine
+                );
+
+                audit.add(new AuditEntry(
+                        rule.id(),
+                        rule.name(),
+                        rule.type(),
+                        RuleStatus.APPLIED,
+                        discount,
+                        "Coupon and payment conditions matched"
+                ));
+
+                if (rule.exclusiveGroup() != null
+                        && !rule.exclusiveGroup().isBlank()) {
+                    claimedGroups.add(rule.exclusiveGroup());
+                }
+
+                continue;
+            }
+
+        }
+
+
+        BigDecimal finalTotal = Money.of(PricingCalculator.subtotal(units));
+        BigDecimal totalDiscount = Money.of(originalSubtotal.subtract(finalTotal));
+
+        List<ItemizedLine> lines =
+                PricingCalculator.toItemizedLines(cart, units);
 
         return new EvaluationResult(
                 cart.cartId(),
                 cart.currency(),
-                original,
-                Money.ZERO,
-                original,
+                originalSubtotal,
+                totalDiscount,
+                finalTotal,
                 lines,
-                audit);
+                audit
+        );
     }
 
-    private static ItemizedLine unchangedLine(CartItem item) {
-        var extended = Money.extended(item.unitPrice(), item.quantity());
-        return new ItemizedLine(
-                item.sku(),
-                item.category(),
-                item.quantity(),
-                Money.of(item.unitPrice()),
-                extended,
-                Money.ZERO,
-                extended);
-    }
 }
